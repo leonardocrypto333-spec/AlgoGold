@@ -1,0 +1,37 @@
+
+name: Build Gold Quant Scalper
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install cTrader CLI
+        shell: pwsh
+        run: dotnet tool install --global cTrader.Automate
+
+      - name: Build cBot
+        shell: pwsh
+        run: |
+          cd GoldQuantScalper
+          ctrader-cli build
+
+      - name: Upload compiled cBot
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoldQuantScalper-V1.0
+          path: '**/*.algo'
+          if-no-files-found: error
