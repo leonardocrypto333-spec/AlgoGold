@@ -15,9 +15,9 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install requests beautifulsoup4
-      - name: Fetch CPI NFP FOMC candidate events
+      - name: Fetch and audit CPI NFP FOMC candidate events
         run: python research/acquire_macro.py
-      - name: Archive unverified candidates and coverage audit
+      - name: Archive candidates even when coverage fails
         if: always()
         uses: actions/upload-artifact@v4
         with:
