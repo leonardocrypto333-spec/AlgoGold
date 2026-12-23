@@ -36,45 +36,81 @@ def time_from(text):
 def add(day,clock,kind,url,detail,confidence="candidate"):
     timestamp=dt.datetime.combine(day,clock,tzinfo=TZ).astimezone(dt.timezone.utc).isoformat()
     events.append(dict(timestamp_utc=timestamp,date_et=day.isoformat(),time_et=clock.strftime("%H:%M"),event=kind,source_url=url,description=detail[:250],verification_status=confidence))
-# St Louis Fed FRED economic release calendars: CPI=10, Employment Situation=50.
-# FRED calendar timestamps are displayed in US CENTRAL time, NOT New York.
-# A calendar event is only a candidate pending independent verification.
-CENTRAL=ZoneInfo("America/Chicago")
-def parse_fred_calendar(page,year,kind,url):
-    # Extract date/time pairs from FRED's calendar DOM in reading order.
-    # Require explicit month/day/year and a clock, rather than inventing times.
-    raw=page.get_text("\\n",strip=True)
-    datepat=re.compile(r"\\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\\s+(January|February|March|April|May|June|July|August|September|October|November|December)\\s+(\\d{1,2}),?\\s+(20\\d{2})",re.I)
-    timepat=re.compile(r"\\b(\\d{1,2}):(\\d{2})\\s*(am|pm)\\b",re.I)
-    matches=list(datepat.finditer(raw))
-    result=[]
-    for i,m in enumerate(matches):
-        try:day=dt.date(int(m[3]),MONTHS[m[1].lower()],int(m[2]))
-        except ValueError:continue
-        if day.year!=year:continue
-        segment=raw[m.end():matches[i+1].start() if i+1<len(matches) else min(len(raw),m.end()+350)]
-        t=timepat.search(segment)
-        if not t:continue
-        hour=int(t[1])%12+(12 if t[3].lower()=="pm" else 0)
-        clock=dt.time(hour,int(t[2]))
-        # A FRED page may contain unrelated UI dates; require release title.
-        if ("consumer price index" if kind=="CPI" else "employment situation") not in segment.lower():continue
-        local=dt.datetime.combine(day,clock,tzinfo=CENTRAL)
-        eastern=local.astimezone(TZ)
-        add(eastern.date(),eastern.time().replace(tzinfo=None),kind,url,"FRED calendar; converted US Central to Eastern; "+segment[:100])
-        result.append(day)
-    return len(set(result))
+# Fast static CSV mirrors (third-party compilation; must be audited).
+# Never infer missing timestamps or treat these files as officially verified.
+import io
+CSV_MIRRORS={
+    "CPI":"https://multialphas.com/assets/tools/econ-events/python/cpi-release-dates.csv",
+    "NFP":"https://multialphas.com/assets/tools/econ-events/python/nfp-release-dates.csv",
+}
+def read_mirror(kind,url):
+    response=S.get(url,timeout=(5,12))
+    response.raise_for_status()
+    if len(response.content)>2_000_000:raise ValueError("CSV unexpectedly large")
+    content=response.content.decode("utf-8-sig")
+    reader=csv.DictReader(io.StringIO(content))
+    if not reader.fieldnames:raise ValueError("Missing CSV header")
+    rows=list(reader)
+    if not rows:raise ValueError("Empty CSV")
+    found=set()
+    for record in rows:
+        cols={str(k).strip().lower():str(v or "").strip() for k,v in record.items() if k}
+        def pick(*names):
+            for name in names:
+                if cols.get(name):return cols[name]
+            return ""
+        # Prefer an explicit timezone-aware ISO UTC timestamp.
+        value=pick("timestamp_utc","datetime_utc","release_datetime_utc","scheduled_at","utc","date_utc","release_utc")
+        parsed=None
+        if value:
+            try:
+                parsed=dt.datetime.fromisoformat(value.replace("Z","+00:00"))
+                if parsed.tzinfo is None:parsed=None
+            except ValueError:pass
+        if parsed is None:
+            et=pick("datetime_et","timestamp_et","release_datetime_et","date_et","release_date_et","datetime_ny")
+            if et:
+                try:
+                    parsed=dt.datetime.fromisoformat(et.replace("Z","+00:00"))
+                    if parsed.tzinfo is None:parsed=parsed.replace(tzinfo=TZ)
+                except ValueError:pass
+        if parsed is None:
+            date=pick("release_date","date","date_et","scheduled_date","event_date")
+            time=pick("time_et","release_time","time","scheduled_time_et")
+            if date and time:
+                try:
+                    day=dt.date.fromisoformat(date[:10])
+                    clock=dt.time.fromisoformat(time.replace(" ET","").replace(" EST","").replace(" EDT",""))
+                    parsed=dt.datetime.combine(day,clock,tzinfo=TZ)
+                except ValueError:pass
+        if parsed is None:continue
+        eastern=parsed.astimezone(TZ)
+        if not (2015<=eastern.year<=2026):continue
+        # Reject timezones/times that contradict standard BLS 08:30 ET publication.
+        if (eastern.hour,eastern.minute)!=(8,30):continue
+        key=(kind,eastern.date())
+        if key in found:continue
+        found.add(key)
+        add(eastern.date(),eastern.time().replace(tzinfo=None),kind,url,
+            "Third-party mirror; official source verification pending","candidate_third_party")
+    return found,len(rows),list(reader.fieldnames)
+counts_by_year={year:{"CPI":0,"NFP":0} for year in range(2015,2027)}
+mirror_errors=[]
+for kind,url in CSV_MIRRORS.items():
+    try:
+        found,n,headers=read_mirror(kind,url)
+        for _,day in found:counts_by_year[day.year][kind]+=1
+        print(f"MIRROR {kind}: rows={n} matched={len(found)} headers={headers}",flush=True)
+    except Exception as e:
+        mirror_errors.append(f"{kind}: {type(e).__name__}: {e}")
+        print(f"MIRROR ERROR {kind}: {e}",flush=True)
 for year in range(2015,2027):
-    counts={"CPI":0,"NFP":0}
-    errors=[]
-    for kind,rid in (("CPI",10),("NFP",50)):
-        url=f"https://fred.stlouisfed.org/releases/calendar?rid={rid}&view=year&vs={year}-01-01&ve={year}-12-31"
-        try:
-            page=soup(url)
-            counts[kind]=parse_fred_calendar(page,year,kind,url)
-        except Exception as e:errors.append(f"{kind}: {e}")
-    ok=counts["CPI"]>=10 and counts["NFP"]>=10
-    audit.append(dict(year=year,source="FRED CPI/NFP",status="parsed" if not errors else "ERROR",cpi=counts["CPI"],nfp=counts["NFP"],fomc="",coverage_pass=ok and not errors,notes="; ".join(errors) or "FRED calendar candidate dates; not independently verified"))
+    counts=counts_by_year[year]
+    # Avoid assuming exactly 12 releases: holidays/shutdowns can alter counts.
+    ok=counts["CPI"]>=10 and counts["NFP"]>=10 and not mirror_errors
+    audit.append(dict(year=year,source="CSV mirror CPI/NFP",status="parsed" if not mirror_errors else "ERROR",
+        cpi=counts["CPI"],nfp=counts["NFP"],fomc="",coverage_pass=ok,
+        notes="Third-party mirror, independent audit pending; "+"; ".join(mirror_errors)))
 # FOMC calendar has separate historical pages. Extract exact statement URLs.
 base="https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
 for year in range(2015,2027):
