@@ -1,0 +1,55 @@
+name: NAS100 M1 Dukascopy archive
+on:
+  workflow_dispatch:
+    inputs:
+      year:
+        description: Year to download or all
+        required: true
+        default: '2025'
+        type: choice
+        options: ['2025','2026','2024','2023','2022','2021','2020','2019','2018','2017','2016','2015','all']
+permissions:
+  contents: read
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        year: [2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026]
+    if: ${{ inputs.year == 'all' || inputs.year == format('{0}', matrix.year) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download M1 monthly bid and ask
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p raw output
+          YEAR=${{ matrix.year }}
+          for MONTH in $(seq -w 1 12); do
+            FROM="${YEAR}-${MONTH}-01"
+            TO=$(date -u -d "$FROM +1 month" +%Y-%m-%d)
+            if [[ "$FROM" > "2026-12-23" ]]; then continue; fi
+            if [[ "$TO" > "2026-12-24" ]]; then TO="2026-12-24"; fi
+            for SIDE in bid ask; do
+              npx --yes dukascopy-node@1.52.0 -i usatechidxusd -from "$FROM" -to "$TO" -t m1 -p "$SIDE" -f csv -v -dir raw -fn "nas100-${YEAR}-${MONTH}-${SIDE}" -bs 5 -bp 1500 -r 4
+              test -s "raw/nas100-${YEAR}-${MONTH}-${SIDE}.csv"
+            done
+          done
+      - name: Consolidate and validate
+        run: python scripts/merge_nas100.py --year ${{ matrix.year }} --raw raw --output output
+      - name: Upload annual CSV
+        uses: actions/upload-artifact@v4
+        with:
+          name: NAS100-M1-${{ matrix.year }}
+          path: output/*
+          if-no-files-found: error
+          retention-days: 30
