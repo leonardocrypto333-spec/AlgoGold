@@ -36,26 +36,45 @@ def time_from(text):
 def add(day,clock,kind,url,detail,confidence="candidate"):
     timestamp=dt.datetime.combine(day,clock,tzinfo=TZ).astimezone(dt.timezone.utc).isoformat()
     events.append(dict(timestamp_utc=timestamp,date_et=day.isoformat(),time_et=clock.strftime("%H:%M"),event=kind,source_url=url,description=detail[:250],verification_status=confidence))
+# St Louis Fed FRED economic release calendars: CPI=10, Employment Situation=50.
+# FRED calendar timestamps are displayed in US CENTRAL time, NOT New York.
+# A calendar event is only a candidate pending independent verification.
+CENTRAL=ZoneInfo("America/Chicago")
+def parse_fred_calendar(page,year,kind,url):
+    # Extract date/time pairs from FRED's calendar DOM in reading order.
+    # Require explicit month/day/year and a clock, rather than inventing times.
+    raw=page.get_text("\\n",strip=True)
+    datepat=re.compile(r"\\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\\s+(January|February|March|April|May|June|July|August|September|October|November|December)\\s+(\\d{1,2}),?\\s+(20\\d{2})",re.I)
+    timepat=re.compile(r"\\b(\\d{1,2}):(\\d{2})\\s*(am|pm)\\b",re.I)
+    matches=list(datepat.finditer(raw))
+    result=[]
+    for i,m in enumerate(matches):
+        try:day=dt.date(int(m[3]),MONTHS[m[1].lower()],int(m[2]))
+        except ValueError:continue
+        if day.year!=year:continue
+        segment=raw[m.end():matches[i+1].start() if i+1<len(matches) else min(len(raw),m.end()+350)]
+        t=timepat.search(segment)
+        if not t:continue
+        hour=int(t[1])%12+(12 if t[3].lower()=="pm" else 0)
+        clock=dt.time(hour,int(t[2]))
+        # A FRED page may contain unrelated UI dates; require release title.
+        if ("consumer price index" if kind=="CPI" else "employment situation") not in segment.lower():continue
+        local=dt.datetime.combine(day,clock,tzinfo=CENTRAL)
+        eastern=local.astimezone(TZ)
+        add(eastern.date(),eastern.time().replace(tzinfo=None),kind,url,"FRED calendar; converted US Central to Eastern; "+segment[:100])
+        result.append(day)
+    return len(set(result))
 for year in range(2015,2027):
-    url=f"https://www.bls.gov/schedule/{year}/home.htm"
-    counts={"CPI":0,"NFP":0}; notes=[]
-    try:
-        page=soup(url)
-        # Parse table rows with individual date/time columns, not only full dates.
-        for tr in page.select("tr"):
-            cells=[" ".join(c.stripped_strings) for c in tr.find_all(["td","th"],recursive=False)]
-            line=" | ".join(cells)
-            low=line.lower()
-            kind="CPI" if "consumer price index" in low else "NFP" if "employment situation" in low else None
-            if not kind:continue
-            day=next((d for c in cells if (d:=date_from(c,year))),None)
-            clock=next((t for c in cells if (t:=time_from(c))),None)
-            if day is None or clock is None or day.year!=year:
-                notes.append("Unparsed row: "+line[:110]);continue
-            add(day,clock,kind,url,line);counts[kind]+=1
-        audit.append(dict(year=year,source="BLS",status="parsed",cpi=counts["CPI"],nfp=counts["NFP"],fomc="",coverage_pass=counts["CPI"]>=10 and counts["NFP"]>=10,notes="; ".join(notes[:2]) or "Date/time extracted; still requires audit"))
-    except Exception as e:
-        audit.append(dict(year=year,source="BLS",status="ERROR",cpi=0,nfp=0,fomc="",coverage_pass=False,notes=str(e)[:250]))
+    counts={"CPI":0,"NFP":0}
+    errors=[]
+    for kind,rid in (("CPI",10),("NFP",50)):
+        url=f"https://fred.stlouisfed.org/releases/calendar?rid={rid}&view=year&vs={year}-01-01&ve={year}-12-31"
+        try:
+            page=soup(url)
+            counts[kind]=parse_fred_calendar(page,year,kind,url)
+        except Exception as e:errors.append(f"{kind}: {e}")
+    ok=counts["CPI"]>=10 and counts["NFP"]>=10
+    audit.append(dict(year=year,source="FRED CPI/NFP",status="parsed" if not errors else "ERROR",cpi=counts["CPI"],nfp=counts["NFP"],fomc="",coverage_pass=ok and not errors,notes="; ".join(errors) or "FRED calendar candidate dates; not independently verified"))
 # FOMC calendar has separate historical pages. Extract exact statement URLs.
 base="https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
 for year in range(2015,2027):
