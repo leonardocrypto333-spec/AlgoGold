@@ -18,8 +18,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        year: [2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026]
-    if: ${{ inputs.year == 'all' || inputs.year == format('{0}', matrix.year) }}
+        year: ${{ fromJSON(inputs.year == 'all' && '[2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026]' || format('[{0}]', inputs.year)) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
